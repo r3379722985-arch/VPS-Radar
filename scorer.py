@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import time
 from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+PRICE_PARSER_VERSION = 2
 
 DEFAULT_EXCHANGE_RATES: dict[str, float] = {
     "USD": 1.0,
@@ -12,6 +15,12 @@ DEFAULT_EXCHANGE_RATES: dict[str, float] = {
     "EUR": 0.92,
     "GBP": 0.79,
     "HKD": 7.8,
+    "CAD": 1.38,
+    "AUD": 1.54,
+    "SGD": 1.34,
+    "JPY": 152.0,
+    "TWD": 32.5,
+    "NZD": 1.68,
 }
 
 # Always stripped and treated as affiliate params regardless of path
@@ -110,20 +119,193 @@ AIRPORT_DUAL_OUTAGE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_PERIOD_GROUP = r"(yr|year|annual|annually|年|mo|month|monthly|月|quarter|quarterly|季|半年|semi)"
+# --- Unified Price / Currency / Period / Discount / Stock Patterns ---
 
-PRICE_PREFIX_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("USD", re.compile(r"(?:\$|usd\s*)(\d+(?:\.\d{1,2})?)\s*(?:/|\s*per\s*|\s*每?)?\s*" + _PERIOD_GROUP + r"?", re.IGNORECASE)),
-    ("CNY", re.compile(r"(?:¥|￥|rmb\s*|cny\s*)(\d+(?:\.\d{1,2})?)\s*(?:/|\s*每?)?\s*" + _PERIOD_GROUP + r"?", re.IGNORECASE)),
-    ("EUR", re.compile(r"(?:€|eur\s*)(\d+(?:\.\d{1,2})?)\s*(?:/|\s*per\s*|\s*每?)?\s*" + _PERIOD_GROUP + r"?", re.IGNORECASE)),
-    ("GBP", re.compile(r"(?:£|gbp\s*)(\d+(?:\.\d{1,2})?)\s*(?:/|\s*per\s*|\s*每?)?\s*" + _PERIOD_GROUP + r"?", re.IGNORECASE)),
+_AMOUNT_PAT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\d,]|\.\d)"
+
+_ISO_CODES_PAT = r"(?:USD|CAD|HKD|AUD|SGD|TWD|NZD|EUR|GBP|CNY|RMB|JPY)"
+
+# Longest prefix symbols first; negative lookbehind protects '$' and '¥' from prefixed currency forms
+_PREFIX_CUR_PAT = (
+    r"(?:"
+    r"(?<![A-Za-z])(?:CAD\$|HKD\$|AUD\$|SGD\$|TWD\$|NZD\$|USD\$|CA\$|C\$|HK\$|AU\$|A\$|SG\$|S\$|NT\$|NZ\$|US\$|\$)"
+    r"|(?<![A-Za-z])(?:JP[¥￥]|CN[¥￥]|[¥￥])"
+    r"|€|£"
+    r"|(?<![A-Za-z])" + _ISO_CODES_PAT + r"(?![A-Za-z])"
+    r"|人民币|美元|美金|加元|加币|港币|港元|澳元|新元|坡币|新台币|台币|纽元|新西兰元|欧元|英镑|日元"
+    r")"
 )
 
-PRICE_SUFFIX_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("USD", re.compile(r"(\d+(?:\.\d{1,2})?)\s*(?:刀|美元|美金|usd)\s*(?:/|\s*每?)?\s*" + _PERIOD_GROUP + r"?", re.IGNORECASE)),
-    ("CNY", re.compile(r"(\d+(?:\.\d{1,2})?)\s*(?:元|块|rmb|cny)\s*(?:/|\s*每?)?\s*" + _PERIOD_GROUP + r"?", re.IGNORECASE)),
-    ("EUR", re.compile(r"(\d+(?:\.\d{1,2})?)\s*(?:欧|欧元|eur)\s*(?:/|\s*每?)?\s*" + _PERIOD_GROUP + r"?", re.IGNORECASE)),
-    ("GBP", re.compile(r"(\d+(?:\.\d{1,2})?)\s*(?:镑|英镑|gbp)\s*(?:/|\s*每?)?\s*" + _PERIOD_GROUP + r"?", re.IGNORECASE)),
+_SUFFIX_CUR_PAT = (
+    r"(?:"
+    r"(?<![A-Za-z])" + _ISO_CODES_PAT + r"(?![A-Za-z])"
+    r"|美元|美金|刀|加元|加币|港币|港元|澳元|新元|坡币|新台币|台币|纽元|新西兰元"
+    r"|欧元|欧(?!洲|美|盟)|英镑|镑|人民币|元(?!旦|素|数据)|块|日元|円"
+    r")"
+)
+
+_TRAILING_CUR_PAT = (
+    r"(?:"
+    r"(?<![A-Za-z])" + _ISO_CODES_PAT + r"(?![A-Za-z])"
+    r"|日元|円"
+    r")"
+)
+
+# Prefix period (unambiguous billing terms preceding the price)
+_PREFIX_PERIOD_PAT = (
+    r"(?:"
+    r"(?<![A-Za-z])(?:triennially|triennial|biennially|biennial"
+    r"|semi[ \t-]?annually|semi[ \t-]?annual|semiannually|semiannual"
+    r"|half[ \t-]?yearly|half[ \t-]?year|quarterly|quarter|monthly|annually|annual|yearly)(?![A-Za-z])"
+    r"|(?<!\d)(?:3[ \t]*(?:years?|yrs?)|2[ \t]*(?:years?|yrs?)|1[ \t]*(?:year|yr))(?![A-Za-z])"
+    r"|(?<!\d)(?:(?:三|3)[ \t]*年付?|(?:两|兩|二|2)[ \t]*年付?|(?:一|1)[ \t]*年付|半年付?|季付|季度|每季|月付|每月|年付|每年)"
+    r")"
+)
+
+# Suffix period (longest / most specific first so semi-annually/biennially/triennially never fall back to annual)
+_SUFFIX_PERIOD_EN_PAT = (
+    r"(?:"
+    r"triennially|triennial|3[ \t]*(?:years?|yrs?)|36[ \t]*(?:months?|mos?)"
+    r"|biennially|biennial|2[ \t]*(?:years?|yrs?)|24[ \t]*(?:months?|mos?)"
+    r"|semi[ \t-]?annually|semi[ \t-]?annual|semiannually|semiannual|half[ \t-]?yearly|half[ \t-]?year|6[ \t]*(?:months?|mos?)|semi"
+    r"|quarterly|quarter|qtr|3[ \t]*(?:months?|mos?)"
+    r"|monthly|month|mos?|p/m|pm"
+    r"|annually|annual|yearly|year|yrs?|1[ \t]*(?:year|yr)|12[ \t]*(?:months?|mos?)"
+    r")(?![A-Za-z])"
+)
+
+_SUFFIX_PERIOD_CN_PAT = (
+    r"(?:"
+    r"(?:三|3)[ \t]*年付?"
+    r"|(?:两|兩|二|2)[ \t]*年付?"
+    r"|(?:一|1)[ \t]*年付?"
+    r"|半年付?"
+    r"|季付|季度|每季|季(?!付|度|节)"
+    r"|月付|每月|月(?!付|底|初|末|份|亮|饼|日|号)"
+    r"|年付|每年|年(?!付|底|初|末|轻|龄|份|级|代|货|味)"
+    r")"
+)
+
+_SUFFIX_PERIOD_CLAUSE = (
+    r"(?:"
+    r"(?:[ \t]*(?:/|\bper\b)[ \t]*|[ \t]+)(?P<s_per_en>" + _SUFFIX_PERIOD_EN_PAT + r")"
+    r"|[ \t]*/[ \t]*(?P<s_per_short>[myq])(?![A-Za-z])"
+    r"|(?:[ \t]*(?:/|每)[ \t]*|[ \t]*)(?P<s_per_cn>" + _SUFFIX_PERIOD_CN_PAT + r")"
+    r")"
+)
+
+_PRICE_CORE_A = (
+    r"(?P<p_cur_a>" + _PREFIX_CUR_PAT + r")[ \t]*(?P<amt1_a>" + _AMOUNT_PAT + r")(?:[ \t]*(?P<s_cur1_a>" + _SUFFIX_CUR_PAT + r"))?"
+    r"|"
+    r"(?<![A-Za-z0-9.,$€£¥￥])(?P<amt2_a>" + _AMOUNT_PAT + r")[ \t]*(?P<s_cur2_a>" + _SUFFIX_CUR_PAT + r")"
+)
+
+_PRICE_CORE_B = (
+    r"(?P<p_cur_b>" + _PREFIX_CUR_PAT + r")[ \t]*(?P<amt1_b>" + _AMOUNT_PAT + r")(?:[ \t]*(?P<s_cur1_b>" + _SUFFIX_CUR_PAT + r"))?"
+    r"|"
+    r"(?<![A-Za-z0-9.,$€£¥￥])(?P<amt2_b>" + _AMOUNT_PAT + r")[ \t]*(?P<s_cur2_b>" + _SUFFIX_CUR_PAT + r")"
+)
+
+# Branch A handles prefix-period prices (e.g. '月付 $5 / 年付 $50') without consuming the next price's period;
+# Branch B handles suffix-period / inline-code prices (e.g. 'C$5 CAD / Monthly', '$5/mo $50/yr').
+PRICE_EXPR_RE = re.compile(
+    r"(?:"
+    r"(?P<p_per>" + _PREFIX_PERIOD_PAT + r")[ \t]*(?:[:：\-]|价|价格|特价|优惠价)?[ \t]*"
+    r"(?:" + _PRICE_CORE_A + r")"
+    r"(?:[ \t]+(?P<t_cur_a>" + _TRAILING_CUR_PAT + r"))?"
+    r"|"
+    r"(?:" + _PRICE_CORE_B + r")"
+    r"(?:" + _SUFFIX_PERIOD_CLAUSE + r")?"
+    r"(?:[ \t]+(?P<t_cur_b>" + _TRAILING_CUR_PAT + r"))?"
+    r")",
+    re.IGNORECASE,
+)
+
+PRICE_LINE_LABEL_RE = re.compile(
+    r"^\s*(?:价格|價格|售价|售價|费用|費用|套餐价|月付价|年付价|price|pricing)\s*[:：]",
+    re.IGNORECASE,
+)
+
+JPY_LINE_HINT_RE = re.compile(
+    r"(?:(?<![A-Za-z])JPY(?![A-Za-z])|(?<![A-Za-z])JP[¥￥]|日元|円)",
+    re.IGNORECASE,
+)
+
+SETUP_AFTER_RE = re.compile(
+    r"^[ \t]*(?:setup(?:\s*fee)?|set-up(?:\s*fee)?|installation(?:\s*fee)?|one[\s-]?time(?:\s*fee)?|安装费|初装费|设置费|一次性(?:费用?)?)\b",
+    re.IGNORECASE,
+)
+
+SETUP_BEFORE_RE = re.compile(
+    r"(?:(?<![免无零0])(?:安装费|初装费|设置费|一次性(?:费用?)?)|(?<!no\s)(?<!free\s)(?:setup(?:\s*fee)?|set-up(?:\s*fee)?|installation(?:\s*fee)?|one[\s-]?time(?:\s*fee)?))\s*[:：]?\s*$",
+    re.IGNORECASE,
+)
+
+ORIGINAL_PRICE_BEFORE_RE = re.compile(
+    r"(?:原价|原價|折前价?|划线价|门市价|\bwas\b|\boriginally\b|\bregular\b|before\s+discount)\s*[:：]?\s*$",
+    re.IGNORECASE,
+)
+
+DISCOUNTED_PRICE_BEFORE_RE = re.compile(
+    r"(?:折后价?|折後价?|现价|現價|特价|优惠价|活动价|到手价?|实付|券后价?|折扣价|after\s+discount|\bnow\b|\bsale\b|\bpromo\b|\bfinal\b)\s*[:：]?\s*$",
+    re.IGNORECASE,
+)
+
+COUPON_LINE_LABEL_RE = re.compile(
+    r"^\s*(?:优惠|優惠|折扣|优惠码|優惠碼|coupon|promo|discount)\s*[:：]",
+    re.IGNORECASE,
+)
+
+PCT_OFF_RE = re.compile(
+    r"(?<!\d)(\d{1,2}(?:\.\d+)?)\s*%\s*off\b",
+    re.IGNORECASE,
+)
+
+CN_DISCOUNT_RE = re.compile(
+    r"(?<!\d)(\d(?:\.\d)?|[1-9]\d)\s*折",
+)
+
+STOCK_LINE_RE = re.compile(
+    r"^\s*(?:库存|庫存|余量|餘量|现货|現貨|stock|availability)\s*[:：]\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+
+STOCK_VAL_OOS_ZERO_RE = re.compile(r"^0(?:\s|$|[^\d.])")
+STOCK_VAL_OOS_NO_RE = re.compile(
+    r"^(?:n/a|na|no|none|false|否|暂无|暫無|无|無|空)(?:\b|[\s,，/（(]|可用|available|$)"
+    r"|^n(?:\s+可用|\s+available|\s*$|[，,./;；)）])",
+    re.IGNORECASE,
+)
+STOCK_VAL_OOS_WORD_RE = re.compile(
+    r"(?:缺货|无货|無貨|暂无|暫無|已?售罄|已?售完|卖光|卖完|没货|沒貨|断货|无库存|無庫存|out\s+of\s+stock|sold\s+out|unavailable|\boos\b)",
+    re.IGNORECASE,
+)
+STOCK_VAL_IN_QTY_RE = re.compile(
+    r"^([1-9]\d*)(?:\s*(?:可用|台|个|件|份|available|in\s+stock|left|remaining)?(?:\b|$|\s))",
+    re.IGNORECASE,
+)
+STOCK_VAL_IN_WORD_RE = re.compile(
+    r"^(?:yes|true|有货|有貨|充足|现货|現貨|available|in\s+stock)(?:\b|[\s,，/（(]|可用|$)"
+    r"|^y(?:\s+可用|\s+available|\s*$|[，,./;；)）])"
+    r"|^有(?:\s*$|[，,./;；)）])",
+    re.IGNORECASE,
+)
+
+STOCK_TEXT_OOS_RE = re.compile(
+    r"(?:(?<!此前)(?<!之前)(?<!一直)(?<!长期)(?<!经常)(?<!曾经)(?<!即将)(?<!快要)(?:缺货|无货|無貨|已?售罄|已?售完|无库存|無庫存)"
+    r"|(?<!was\s)(?<!previously\s)(?:\bout\s+of\s+stock\b|\bsold\s+out\b)"
+    r"|(?:^|[\s,，:：(\[【])0\s*可用(?:\b|$|\s|[，,。！!）\]】]))",
+    re.IGNORECASE,
+)
+
+STOCK_TEXT_IN_RE = re.compile(
+    r"(?:(?<!没)(?<!无)(?<!不)(?:有货|有貨|现货|現貨)|(?<!out\sof\s)(?:\bback\s+in\s+stock\b|\bin\s+stock\b))",
+    re.IGNORECASE,
+)
+
+PRODUCT_LINE_RE = re.compile(
+    r"^\s*(?:产品|產品|套餐|机型|型号|plan|product)\s*[:：]\s*(.+?)\s*$",
+    re.IGNORECASE,
 )
 
 FREE_DEAL_RE = re.compile(
@@ -132,6 +314,99 @@ FREE_DEAL_RE = re.compile(
 )
 
 RISK_LEVELS_ORDERED = ("NONE", "L1", "L2", "L3", "L4")
+
+_PERIOD_CN_LABELS: dict[str, str] = {
+    "month": "月付",
+    "quarter": "季付",
+    "halfyear": "半年付",
+    "year": "年付",
+    "biennial": "两年付",
+    "triennial": "三年付",
+    "unknown": "未知周期",
+}
+
+_CURRENCY_SYMBOL_MAP: dict[str, tuple[str, bool]] = {
+    "CAD$": ("CAD", True),
+    "C$": ("CAD", False),
+    "CA$": ("CAD", False),
+    "CAD": ("CAD", True),
+    "加元": ("CAD", False),
+    "加币": ("CAD", False),
+    "HKD$": ("HKD", True),
+    "HK$": ("HKD", False),
+    "HKD": ("HKD", True),
+    "港币": ("HKD", False),
+    "港元": ("HKD", False),
+    "AUD$": ("AUD", True),
+    "A$": ("AUD", False),
+    "AU$": ("AUD", False),
+    "AUD": ("AUD", True),
+    "澳元": ("AUD", False),
+    "SGD$": ("SGD", True),
+    "S$": ("SGD", False),
+    "SG$": ("SGD", False),
+    "SGD": ("SGD", True),
+    "新元": ("SGD", False),
+    "坡币": ("SGD", False),
+    "TWD$": ("TWD", True),
+    "NT$": ("TWD", False),
+    "TWD": ("TWD", True),
+    "新台币": ("TWD", False),
+    "台币": ("TWD", False),
+    "NZD$": ("NZD", True),
+    "NZ$": ("NZD", False),
+    "NZD": ("NZD", True),
+    "纽元": ("NZD", False),
+    "新西兰元": ("NZD", False),
+    "USD$": ("USD", True),
+    "US$": ("USD", False),
+    "$": ("USD", False),
+    "USD": ("USD", True),
+    "美元": ("USD", False),
+    "美金": ("USD", False),
+    "刀": ("USD", False),
+    "€": ("EUR", False),
+    "EUR": ("EUR", True),
+    "欧元": ("EUR", False),
+    "欧": ("EUR", False),
+    "£": ("GBP", False),
+    "GBP": ("GBP", True),
+    "英镑": ("GBP", False),
+    "镑": ("GBP", False),
+    "CN¥": ("CNY", False),
+    "CN￥": ("CNY", False),
+    "¥": ("CNY", False),
+    "￥": ("CNY", False),
+    "CNY": ("CNY", True),
+    "RMB": ("CNY", True),
+    "人民币": ("CNY", False),
+    "元": ("CNY", False),
+    "块": ("CNY", False),
+    "JP¥": ("JPY", False),
+    "JP￥": ("JPY", False),
+    "JPY": ("JPY", True),
+    "日元": ("JPY", False),
+    "円": ("JPY", False),
+}
+
+
+def _safe_int(val: Any, default: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(val: Any, default: float) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return default
+    return fv if math.isfinite(fv) else default
 
 
 def is_airport_fault_signal(title: str, content: str) -> bool:
@@ -148,7 +423,7 @@ def _downgrade_risk_level(risk_level: str) -> str:
 
 def strip_aff_and_canonicalize(url: str) -> tuple[str, bool]:
     """Validate http(s) scheme, strip pure AFF/tracking params safely, and canonicalize URL."""
-    raw = CONTROL_CHAR_RE.sub("", (url or "").strip())
+    raw = CONTROL_CHAR_RE.sub("", str(url or "").strip())
     if not raw:
         return "", False
 
@@ -201,7 +476,7 @@ def strip_aff_and_canonicalize(url: str) -> tuple[str, bool]:
 
 
 def _normalize_text_for_fp(text: str) -> str:
-    cleaned = PREFIX_NOISE_RE.sub("", text or "")
+    cleaned = PREFIX_NOISE_RE.sub("", str(text or ""))
     cleaned = URL_IN_TEXT_RE.sub(" ", cleaned)
     cleaned = PRICE_DECIMAL_RE.sub(r"\1", cleaned)
     cleaned = cleaned.lower()
@@ -217,26 +492,233 @@ def compute_fingerprint(title: str, content: str, canonical_url: str) -> str:
 
     url_part = ""
     if canonical_url:
-        parsed = urlsplit(canonical_url)
+        parsed = urlsplit(str(canonical_url))
         host = parsed.netloc.lower()
         if host and not any(host == h or host.endswith("." + h) for h in AGGREGATOR_HOSTS):
             url_part = f"{host}{parsed.path}?{parsed.query}" if parsed.query else f"{host}{parsed.path}"
 
     payload = f"url:{url_part}|txt:{core_text}" if url_part else f"txt:{core_text}"
     if not payload.strip("url:txt:|"):
-        payload = canonical_url or title or content or "empty"
+        payload = str(canonical_url or title or content or "empty")
     return hashlib.sha256(payload.encode("utf-8", errors="ignore")).hexdigest()[:32]
 
 
-def _period_multiplier(unit_raw: str) -> tuple[float, str]:
-    u = (unit_raw or "").strip().lower()
-    if u in ("mo", "month", "monthly", "月"):
-        return 12.0, "month"
-    if u in ("quarter", "quarterly", "季"):
-        return 4.0, "quarter"
-    if u in ("semi", "半年"):
+def _normalize_currency_token(token: Optional[str]) -> tuple[str, bool]:
+    raw = str(token or "").strip()
+    if not raw:
+        return "", False
+    upper = raw.upper()
+    if upper in _CURRENCY_SYMBOL_MAP:
+        return _CURRENCY_SYMBOL_MAP[upper]
+    if raw in _CURRENCY_SYMBOL_MAP:
+        return _CURRENCY_SYMBOL_MAP[raw]
+    return "", False
+
+
+def _resolve_currency(
+    p_tok: Optional[str],
+    s_tok: Optional[str],
+    t_tok: Optional[str],
+    line: str,
+) -> str:
+    p_cur, p_iso = _normalize_currency_token(p_tok)
+    s_cur, s_iso = _normalize_currency_token(s_tok)
+    t_cur, t_iso = _normalize_currency_token(t_tok)
+
+    # Explicit ISO codes (e.g. C$5 CAD, $5 CAD, €5 EUR, ¥500 / Monthly JPY) win over ambiguous symbols
+    if s_cur and s_iso:
+        return s_cur
+    if t_cur and t_iso:
+        return t_cur
+    if p_cur and p_iso:
+        return p_cur
+    if t_cur:
+        return t_cur
+    if p_tok and p_tok.strip() in ("¥", "￥") and JPY_LINE_HINT_RE.search(line):
+        return "JPY"
+    if s_cur:
+        return s_cur
+    if p_cur:
+        return p_cur
+    return "USD"
+
+
+def _period_multiplier(unit_raw: str) -> tuple[Optional[float], str]:
+    """Return (annual_multiplier, canonical_period). Never defaults unknown period to year."""
+    u = re.sub(r"\s+", " ", str(unit_raw or "").strip().lower())
+    if not u:
+        return None, "unknown"
+
+    # Triennial (check before annual/year)
+    if (
+        "triennial" in u
+        or re.fullmatch(r"3\s*(?:years?|yrs?)", u)
+        or re.fullmatch(r"36\s*(?:months?|mos?)", u)
+        or re.fullmatch(r"(?:三|3)\s*年付?", u)
+    ):
+        return 1.0 / 3.0, "triennial"
+
+    # Biennial (check before annual/year)
+    if (
+        "biennial" in u
+        or re.fullmatch(r"2\s*(?:years?|yrs?)", u)
+        or re.fullmatch(r"24\s*(?:months?|mos?)", u)
+        or re.fullmatch(r"(?:两|兩|二|2)\s*年付?", u)
+    ):
+        return 0.5, "biennial"
+
+    # Semi-annual / Half-year (check before annual/year)
+    if (
+        "semi" in u
+        or "half" in u
+        or re.fullmatch(r"6\s*(?:months?|mos?)", u)
+        or "半年" in u
+    ):
         return 2.0, "halfyear"
-    return 1.0, "year"
+
+    # Quarterly
+    if (
+        "quarter" in u
+        or u in ("qtr", "q")
+        or re.fullmatch(r"3\s*(?:months?|mos?)", u)
+        or "季" in u
+    ):
+        return 4.0, "quarter"
+
+    # Monthly
+    if (
+        u in ("m", "mo", "mos", "month", "monthly", "p/m", "pm")
+        or "月" in u
+    ):
+        return 12.0, "month"
+
+    # Annual / Yearly
+    if (
+        u in ("y", "yr", "yrs", "year", "yearly", "annual", "annually")
+        or re.fullmatch(r"1\s*(?:year|yr)", u)
+        or re.fullmatch(r"12\s*(?:months?|mos?)", u)
+        or re.fullmatch(r"(?:一|1)\s*年付?", u)
+        or "年" in u
+    ):
+        return 1.0, "year"
+
+    return None, "unknown"
+
+
+def _format_discount_label(factor: float) -> str:
+    fold = round(factor * 10.0, 2)
+    if abs(fold - round(fold)) < 1e-6:
+        return f"{int(round(fold))}折"
+    return f"{fold:g}折"
+
+
+def _extract_discount_info(text: str) -> Optional[dict[str, Any]]:
+    """Extract discount factor from coupon/promo lines or text without turning % into a price."""
+    lines = str(text or "").splitlines()
+    ordered_lines = [ln for ln in lines if COUPON_LINE_LABEL_RE.search(ln)] + [
+        ln for ln in lines if not COUPON_LINE_LABEL_RE.search(ln)
+    ]
+
+    for ln in ordered_lines:
+        pct_m = PCT_OFF_RE.search(ln)
+        cn_m = CN_DISCOUNT_RE.search(ln)
+        factor: Optional[float] = None
+        raw_parts: list[str] = []
+
+        if pct_m:
+            try:
+                pct = float(pct_m.group(1))
+            except ValueError:
+                pct = 0.0
+            if 0.0 < pct < 95.0:
+                factor = 1.0 - (pct / 100.0)
+                raw_parts.append(pct_m.group(0).strip())
+
+        if cn_m:
+            try:
+                val = float(cn_m.group(1))
+            except ValueError:
+                val = 0.0
+            cn_factor: Optional[float] = None
+            if 0.5 <= val < 10.0:
+                cn_factor = val / 10.0
+            elif 10.0 < val < 100.0:
+                cn_factor = val / 100.0
+            if cn_factor is not None and 0.05 <= cn_factor < 1.0:
+                if factor is None:
+                    factor = cn_factor
+                raw_parts.append(cn_m.group(0).strip())
+
+        if factor is not None and 0.05 <= factor < 1.0:
+            raw_val = (
+                COUPON_LINE_LABEL_RE.sub("", ln).strip()
+                if COUPON_LINE_LABEL_RE.search(ln)
+                else " / ".join(raw_parts)
+            )
+            return {
+                "raw": raw_val[:80],
+                "factor": round(factor, 4),
+                "label": _format_discount_label(factor),
+                "applied": False,
+            }
+
+    return None
+
+
+def extract_stock_status(
+    title: str,
+    content: str,
+    source_type: str = "",
+) -> dict[str, Any]:
+    """Parse inventory/stock status from labeled fields and full text.
+
+    Standalone 'N'/'No'/'否' or '0' is treated as out_of_stock and NEVER as in_stock.
+    Negative integers (e.g. WHMCS '-1' unlimited) remain 'unknown' rather than false OOS.
+    """
+    text = f"{title or ''}\n{content or ''}"
+    seen_lines: set[str] = set()
+    labeled_unknown_raw = ""
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line in seen_lines:
+            continue
+        seen_lines.add(line)
+
+        m = STOCK_LINE_RE.match(line)
+        if not m:
+            continue
+        val = m.group(1).strip()
+        if not val:
+            continue
+
+        if STOCK_VAL_OOS_ZERO_RE.match(val):
+            return {"status": "out_of_stock", "raw": line, "quantity": 0}
+        if STOCK_VAL_OOS_NO_RE.match(val) or STOCK_VAL_OOS_WORD_RE.search(val):
+            return {"status": "out_of_stock", "raw": line, "quantity": None}
+
+        qty_m = STOCK_VAL_IN_QTY_RE.match(val)
+        if qty_m:
+            return {"status": "in_stock", "raw": line, "quantity": int(qty_m.group(1))}
+        if STOCK_VAL_IN_WORD_RE.match(val):
+            return {"status": "in_stock", "raw": line, "quantity": None}
+
+        if not labeled_unknown_raw:
+            labeled_unknown_raw = line
+
+    # WHMCS monitor emits alerts only after confirming restock; avoid false OOS from prose
+    if str(source_type or "").lower() != "whmcs":
+        oos_m = STOCK_TEXT_OOS_RE.search(text)
+        if oos_m:
+            matched_raw = oos_m.group(0).strip()
+            qty = 0 if matched_raw.startswith("0") else None
+            return {"status": "out_of_stock", "raw": matched_raw, "quantity": qty}
+
+    in_m = STOCK_TEXT_IN_RE.search(text)
+    if in_m:
+        return {"status": "in_stock", "raw": in_m.group(0).strip(), "quantity": None}
+
+    return {"status": "unknown", "raw": labeled_unknown_raw, "quantity": None}
 
 
 def extract_and_normalize_price(
@@ -244,44 +726,182 @@ def extract_and_normalize_price(
     content: str,
     exchange_rates: Optional[dict[str, float]] = None,
 ) -> Optional[dict[str, Any]]:
-    """Extract VPS/deal price in USD/CNY/EUR/GBP and normalize to annual_usd."""
+    """Extract VPS/deal price with multi-currency & period support and normalize to annual_usd.
+
+    If billing period cannot be determined, period='unknown' and period_known=False (never
+    silently treated as annual).
+    """
     rates = dict(DEFAULT_EXCHANGE_RATES)
-    if exchange_rates:
+    if isinstance(exchange_rates, dict):
         for k, v in exchange_rates.items():
-            if float(v) > 0:
-                rates[str(k).upper()] = float(v)
+            if v is None or isinstance(v, bool):
+                continue
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fv) and fv > 0:
+                rates[str(k).upper()] = fv
 
     text = f"{title or ''}\n{content or ''}"
-    candidates: list[dict[str, Any]] = []
+    discount_info = _extract_discount_info(text)
 
-    for currency, pattern in PRICE_PREFIX_PATTERNS + PRICE_SUFFIX_PATTERNS:
-        rate = rates.get(currency, 1.0)
-        for m in pattern.finditer(text):
+    candidates: list[dict[str, Any]] = []
+    seen_lines: set[str] = set()
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line in seen_lines:
+            continue
+        seen_lines.add(line)
+
+        on_price_line = bool(PRICE_LINE_LABEL_RE.search(line))
+
+        for m in PRICE_EXPR_RE.finditer(line):
+            amt_str = (
+                m.group("amt1_a")
+                or m.group("amt2_a")
+                or m.group("amt1_b")
+                or m.group("amt2_b")
+                or ""
+            )
             try:
-                amount = float(m.group(1))
+                amount = float(amt_str.replace(",", ""))
             except ValueError:
                 continue
-            if amount <= 0:
+            if not math.isfinite(amount) or amount <= 0:
                 continue
-            mult, period = _period_multiplier(m.group(2) or "")
-            annual_native = amount * mult
-            annual_usd = annual_native / rate
-            if annual_usd < 1.0 or annual_usd > 3000.0:
+
+            before_ctx = line[max(0, m.start() - 28):m.start()]
+            after_ctx = line[m.end():min(len(line), m.end() + 28)]
+
+            if SETUP_AFTER_RE.search(after_ctx) or SETUP_BEFORE_RE.search(before_ctx):
                 continue
+
+            p_cur = m.group("p_cur_a") or m.group("p_cur_b")
+            s_cur = (
+                m.group("s_cur1_a")
+                or m.group("s_cur2_a")
+                or m.group("s_cur1_b")
+                or m.group("s_cur2_b")
+            )
+            t_cur = m.group("t_cur_a") or m.group("t_cur_b")
+            currency = _resolve_currency(p_cur, s_cur, t_cur, line)
+            rate = rates.get(currency)
+            if not rate or not math.isfinite(rate) or rate <= 0:
+                continue
+
+            prefix_period_raw = m.group("p_per") or ""
+            suffix_period_raw = (
+                m.group("s_per_en")
+                or m.group("s_per_short")
+                or m.group("s_per_cn")
+                or ""
+            )
+
+            mult: Optional[float] = None
+            period = "unknown"
+            if prefix_period_raw:
+                mult, period = _period_multiplier(prefix_period_raw)
+            if mult is None and suffix_period_raw:
+                mult, period = _period_multiplier(suffix_period_raw)
+
+            period_known = mult is not None and period != "unknown"
+            annual_native: Optional[float] = None
+            annual_usd: Optional[float] = None
+            monthly_usd: Optional[float] = None
+
+            if period_known and mult is not None:
+                annual_native_exact = amount * mult
+                annual_usd_exact = annual_native_exact / rate
+                if not math.isfinite(annual_usd_exact) or annual_usd_exact < 0.5 or annual_usd_exact > 10000.0:
+                    continue
+                annual_native = round(annual_native_exact, 2)
+                annual_usd = round(annual_usd_exact, 2)
+                monthly_usd = round(annual_usd_exact / 12.0, 2)
+            else:
+                native_usd_exact = amount / rate
+                if not math.isfinite(native_usd_exact) or native_usd_exact < 0.1 or native_usd_exact > 10000.0:
+                    continue
+
+            is_original = bool(ORIGINAL_PRICE_BEFORE_RE.search(before_ctx))
+            is_discounted = bool(DISCOUNTED_PRICE_BEFORE_RE.search(before_ctx))
+
             candidates.append(
                 {
-                    "annual_usd": round(annual_usd, 2),
+                    "annual_usd": annual_usd,
+                    "annual_native": annual_native,
+                    "monthly_usd": monthly_usd,
                     "raw_price": m.group(0).strip(),
                     "currency": currency,
                     "amount": amount,
                     "period": period,
+                    "period_known": period_known,
+                    "on_price_line": on_price_line,
+                    "is_original": is_original,
+                    "is_discounted": is_discounted,
                 }
             )
 
     if not candidates:
         return None
-    candidates.sort(key=lambda c: c["annual_usd"])
-    return candidates[0]
+
+    # Selection priority:
+    # 1. Known billing period over unknown period
+    known_candidates = [c for c in candidates if c["period_known"]]
+    pool = known_candidates if known_candidates else candidates
+
+    # 2. Prefer explicit '价格:' / 'Price:' labeled lines when available
+    price_line_pool = [c for c in pool if c["on_price_line"]]
+    if price_line_pool:
+        pool = price_line_pool
+
+    # 3. Prefer discounted/current price over explicitly marked '原价'/'折前' price
+    discounted_pool = [c for c in pool if c["is_discounted"]]
+    if discounted_pool:
+        pool = discounted_pool
+    else:
+        non_original_pool = [c for c in pool if not c["is_original"]]
+        if non_original_pool:
+            pool = non_original_pool
+
+    # 4. Among remaining valid choices (e.g. '$5/mo or $50/yr'), pick lowest annualized USD
+    if known_candidates:
+        pool.sort(key=lambda c: float(c["annual_usd"]))
+    else:
+        pool.sort(key=lambda c: float(c["amount"]) / rates.get(c["currency"], 1.0))
+
+    best = pool[0]
+
+    coupon_out: Optional[dict[str, Any]] = None
+    effective_annual_usd = best["annual_usd"]
+
+    if discount_info is not None:
+        coupon_out = dict(discount_info)
+        # Only apply discount automatically when the selected price is explicitly pre-discount
+        # and no post-discount price was given; never double-discount or assume pre-discount.
+        if (
+            best["period_known"]
+            and best["annual_usd"] is not None
+            and best["is_original"]
+            and not best["is_discounted"]
+        ):
+            coupon_out["applied"] = True
+            effective_annual_usd = round(float(best["annual_usd"]) * float(coupon_out["factor"]), 2)
+
+    return {
+        "currency": best["currency"],
+        "amount": best["amount"],
+        "period": best["period"],
+        "period_known": best["period_known"],
+        "annual_native": best["annual_native"],
+        "annual_usd": best["annual_usd"],
+        "monthly_usd": best["monthly_usd"],
+        "effective_annual_usd": effective_annual_usd,
+        "raw_price": best["raw_price"],
+        "coupon": coupon_out,
+        "parser_version": PRICE_PARSER_VERSION,
+    }
 
 
 def _match_keywords(text_lower: str, keywords: list[str]) -> list[str]:
@@ -293,6 +913,31 @@ def _match_keywords(text_lower: str, keywords: list[str]) -> list[str]:
     return hits
 
 
+def _match_keywords_boundary(text_lower: str, keywords: list[str]) -> list[str]:
+    """Boundary-aware keyword match for ASCII alphanumeric tokens (avoids GIAVPS->gia, 19929->9929)."""
+    hits: list[str] = []
+    for kw in keywords:
+        clean = str(kw).strip()
+        if not clean:
+            continue
+        low = clean.lower()
+        if low not in text_lower:
+            continue
+        start_ascii = low[0].isascii() and low[0].isalnum()
+        end_ascii = low[-1].isascii() and low[-1].isalnum()
+        if start_ascii or end_ascii:
+            pat = (
+                (r"(?<![a-z0-9])" if start_ascii else "")
+                + re.escape(low)
+                + (r"(?![a-z0-9])" if end_ascii else "")
+            )
+            if re.search(pat, text_lower):
+                hits.append(clean)
+        else:
+            hits.append(clean)
+    return hits
+
+
 def infer_price_identity(
     title: str,
     content: str,
@@ -300,13 +945,14 @@ def infer_price_identity(
     rules: dict[str, Any],
 ) -> tuple[str, str]:
     """Infer normalized (merchant, route) pair for 90-day historical price tracking."""
+    safe_rules = rules if isinstance(rules, dict) else {}
     text_lower = f"{title or ''}\n{content or ''}".lower()
-    vendor_hits = _match_keywords(text_lower, rules.get("vps_trusted_vendors") or [])
-    line_hits = _match_keywords(text_lower, rules.get("vps_line_keywords") or [])
+    vendor_hits = _match_keywords_boundary(text_lower, safe_rules.get("vps_trusted_vendors") or [])
+    line_hits = _match_keywords_boundary(text_lower, safe_rules.get("vps_line_keywords") or [])
 
     merchant = vendor_hits[0].lower() if vendor_hits else ""
     if not merchant and canonical_url:
-        host = urlsplit(canonical_url).netloc.lower()
+        host = urlsplit(str(canonical_url)).netloc.lower()
         if host and not any(host == h or host.endswith("." + h) for h in AGGREGATOR_HOSTS):
             parts = host.split(".")
             merchant = parts[-2] if len(parts) >= 2 else host
@@ -315,12 +961,33 @@ def infer_price_identity(
     return merchant, route
 
 
+def infer_price_plan_key(
+    title: str,
+    content: str,
+    canonical_url: str,
+    rules: dict[str, Any],
+) -> str:
+    """Infer a fine-grained plan key (merchant|route|product_or_spec) for history isolation."""
+    merchant, route = infer_price_identity(title, content, canonical_url, rules)
+    base = f"{merchant or 'unknown'}|{route or 'general'}"
+    text = f"{title or ''}\n{content or ''}"
+    for raw_line in text.splitlines():
+        m = PRODUCT_LINE_RE.match(raw_line.strip())
+        if m:
+            prod = re.sub(r"\s+", " ", m.group(1).strip()).lower()[:64]
+            if prod:
+                return f"{base}|{prod}"
+    return base
+
+
 def _match_configured_airport(
     text_lower: str,
     source_name_lower: str,
     airports_cfg: list[dict[str, Any]],
 ) -> Optional[dict[str, Any]]:
     for ap in airports_cfg:
+        if not isinstance(ap, dict):
+            continue
         name = str(ap.get("name") or "").strip()
         if name and name.lower() in text_lower:
             return ap
@@ -427,18 +1094,18 @@ def _evaluate_airport_risk(
     maint_hits = _match_keywords(text_lower, maint_kws)
     fault_hit = bool(AIRPORT_FAULT_RE.search(text))
 
-    indep_fault_sources = int(db_stats.get("recent_independent_sources") or 0)
+    indep_fault_sources = _safe_int(db_stats.get("recent_independent_sources"), 0)
     has_official_maintenance = bool(db_stats.get("official_maintenance_notice") or maint_hits)
 
     probe = db_stats.get("airport_probe") or {}
     probe_status = str(probe.get("health_status") or "").lower()
-    consecutive_failures = int(probe.get("consecutive_failures") or 0)
+    consecutive_failures = _safe_int(probe.get("consecutive_failures"), 0)
     homepage_ok = probe.get("homepage_ok")
     sub_ok = probe.get("sub_ok")
-    node_count = int(probe.get("node_count", -1)) if probe else -1
-    baseline_nodes = float(probe.get("baseline_node_count", -1)) if probe and probe.get("baseline_node_count") is not None else -1.0
+    node_count = _safe_int(probe.get("node_count", -1), -1) if probe else -1
+    baseline_nodes = _safe_float(probe.get("baseline_node_count"), -1.0) if probe else -1.0
     ssl_days_left = probe.get("ssl_days_left")
-    notice_ratio = float(probe.get("announcement_node_ratio") or 0.0)
+    notice_ratio = _safe_float(probe.get("announcement_node_ratio"), 0.0)
     fake_nodes_detected = bool(probe.get("fake_nodes_detected"))
     core_regions_zeroed = list(probe.get("core_regions_zeroed") or [])
 
@@ -494,7 +1161,7 @@ def _evaluate_airport_risk(
         reasons.append(f"核心地区节点清零({','.join(core_regions_zeroed)})")
     if node_dropped:
         reasons.append(f"订阅节点较7日中位数骤降({int(baseline_nodes)}->{node_count})")
-    if ssl_days_left is not None and int(ssl_days_left) <= 3:
+    if ssl_days_left is not None and _safe_int(ssl_days_left, 999) <= 3:
         reasons.append(f"SSL证书异常(剩余{ssl_days_left}天)")
     if indep_fault_sources >= 2:
         reasons.append(f"24h独立故障源印证({indep_fault_sources}个)")
@@ -549,22 +1216,24 @@ def classify_and_score(
     db_stats: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Classify item into airport/vps/deal, compute score/risk_level/historical-low, and normalize fields."""
-    stats = db_stats or {}
-    rules = config.get("rules") or {}
-    airports_cfg = config.get("airports") or []
+    safe_item = item_dict if isinstance(item_dict, dict) else {}
+    safe_cfg = config if isinstance(config, dict) else {}
+    stats = db_stats if isinstance(db_stats, dict) else {}
+    rules = safe_cfg.get("rules") if isinstance(safe_cfg.get("rules"), dict) else {}
+    airports_cfg = safe_cfg.get("airports") if isinstance(safe_cfg.get("airports"), list) else []
 
-    title = str(item_dict.get("title") or "").strip()
-    content = str(item_dict.get("content") or "").strip()
-    source_type = str(item_dict.get("source_type") or "unknown").strip()
-    source_name = str(item_dict.get("source_name") or "unknown").strip()
-    author = str(item_dict.get("author") or "").strip()[:120]
-    category_hint = str(item_dict.get("category_hint") or "auto").strip().lower()
-    published_at = int(item_dict.get("published_at") or time.time())
+    title = str(safe_item.get("title") or "").strip()
+    content = str(safe_item.get("content") or "").strip()
+    source_type = str(safe_item.get("source_type") or "unknown").strip()
+    source_name = str(safe_item.get("source_name") or "unknown").strip()
+    author = str(safe_item.get("author") or "").strip()[:120]
+    category_hint = str(safe_item.get("category_hint") or "auto").strip().lower()
+    published_at = _safe_int(safe_item.get("published_at"), int(time.time())) or int(time.time())
 
     if not title and content:
         title = content.splitlines()[0].strip()[:120]
 
-    raw_url, canonical_url, url_is_aff = _select_canonical_url(item_dict)
+    raw_url, canonical_url, url_is_aff = _select_canonical_url(safe_item)
     combined_text = f"{title}\n{content}"
     text_lower = combined_text.lower()
     source_lower = source_name.lower()
@@ -586,8 +1255,8 @@ def classify_and_score(
     block_keywords = list(rules.get("block_keywords") or []) + list(stats.get("extra_block_keywords") or [])
     blocked_sources = [str(s).lower() for s in (stats.get("extra_blocked_sources") or [])]
 
-    realtime_threshold = int(rules.get("realtime_score_threshold", 80))
-    digest_threshold = int(rules.get("digest_score_threshold", 60))
+    realtime_threshold = _safe_int(rules.get("realtime_score_threshold"), 80)
+    digest_threshold = _safe_int(rules.get("digest_score_threshold"), 60)
 
     block_hits = _match_keywords(text_lower, block_keywords)
     is_blocked_source = any(bs and (bs == source_lower or bs in source_lower) for bs in blocked_sources)
@@ -616,6 +1285,12 @@ def classify_and_score(
             "price_info": None,
             "price_merchant": "",
             "price_route": "",
+            "price_plan_key": "",
+            "price_eligible_for_history": False,
+            "stock_status": "unknown",
+            "stock_raw": "",
+            "stock_quantity": None,
+            "is_out_of_stock": False,
             "muted": True,
             "published_at": published_at,
             "reason": reason,
@@ -626,7 +1301,7 @@ def classify_and_score(
 
     priority_hits = _match_keywords(text_lower, rules.get("priority_keywords") or [])
     is_priority = bool(
-        item_dict.get("is_priority")
+        safe_item.get("is_priority")
         or (matched_airport and matched_airport.get("is_priority"))
         or priority_hits
     )
@@ -640,7 +1315,7 @@ def classify_and_score(
             db_stats=stats,
         )
         if is_aff and risk_level == "L1":
-            aff_penalty = int(rules.get("aff_penalty", -20))
+            aff_penalty = _safe_int(rules.get("aff_penalty"), -20)
             score = max(0, score + aff_penalty)
             reasons.append("含推广特征降权")
 
@@ -671,6 +1346,12 @@ def classify_and_score(
             "price_info": None,
             "price_merchant": "",
             "price_route": "",
+            "price_plan_key": "",
+            "price_eligible_for_history": False,
+            "stock_status": "unknown",
+            "stock_raw": "",
+            "stock_quantity": None,
+            "is_out_of_stock": False,
             "muted": False,
             "published_at": published_at,
             "reason": "; ".join(reasons),
@@ -681,9 +1362,16 @@ def classify_and_score(
 
     # VPS / Deal scoring (0 - 100)
     score = 35
-    reasons = []
-    price_info = extract_and_normalize_price(title, content)
+    reasons: list[str] = []
+    exchange_rates = rules.get("exchange_rates") or safe_cfg.get("exchange_rates")
+    price_info = extract_and_normalize_price(title, content, exchange_rates=exchange_rates)
     price_merchant, price_route = infer_price_identity(title, content, canonical_url, rules)
+    price_plan_key = infer_price_plan_key(title, content, canonical_url, rules)
+    stock_info = extract_stock_status(title, content, source_type=source_type)
+    stock_status = str(stock_info.get("status") or "unknown")
+    stock_raw = str(stock_info.get("raw") or "")
+    stock_quantity = stock_info.get("quantity")
+    is_out_of_stock = stock_status == "out_of_stock"
     is_historical_low = False
 
     if source_type == "whmcs":
@@ -691,7 +1379,7 @@ def classify_and_score(
         reasons.append("WHMCS直连补货确认+45")
 
     if category == "vps":
-        line_hits = _match_keywords(text_lower, rules.get("vps_line_keywords") or [])
+        line_hits = _match_keywords_boundary(text_lower, rules.get("vps_line_keywords") or [])
         if line_hits:
             bonus = min(30, 20 + (len(line_hits) - 1) * 5)
             score += bonus
@@ -703,52 +1391,73 @@ def classify_and_score(
             score += bonus
             reasons.append(f"促销信号({','.join(promo_hits[:3])})+{bonus}")
 
-        vendor_hits = _match_keywords(text_lower, rules.get("vps_trusted_vendors") or [])
+        vendor_hits = _match_keywords_boundary(text_lower, rules.get("vps_trusted_vendors") or [])
         if vendor_hits:
             score += 15
             reasons.append(f"口碑商家({vendor_hits[0]})+15")
 
-        budget_usd = float(rules.get("budget_annual_price_usd", 15.0))
-        max_usd = float(rules.get("max_annual_price_usd", 35.0))
+        budget_usd = _safe_float(rules.get("budget_annual_price_usd"), 15.0)
+        max_usd = _safe_float(rules.get("max_annual_price_usd"), 35.0)
 
-        if FREE_DEAL_RE.search(combined_text):
-            score += 25
-            reasons.append("免费/0元+25")
-        elif price_info is not None:
-            annual_usd = float(price_info["annual_usd"])
-            if annual_usd <= budget_usd:
+        if not is_out_of_stock:
+            if FREE_DEAL_RE.search(combined_text):
                 score += 25
-                reasons.append(f"低价年付(折合${annual_usd:.2f}/年)+25")
-            elif annual_usd <= max_usd:
-                score += 15
-                reasons.append(f"合理年付(折合${annual_usd:.2f}/年)+15")
+                reasons.append("免费/0元+25")
+            elif price_info is not None:
+                if not price_info.get("period_known") or price_info.get("effective_annual_usd") is None:
+                    reasons.append("价格周期未知，未计入价格分")
+                else:
+                    eff_usd = float(price_info["effective_annual_usd"])
+                    period = str(price_info.get("period") or "year")
+                    raw_p = str(price_info.get("raw_price") or "")
+                    coupon = price_info.get("coupon") or {}
+                    coupon_note = (
+                        f"，已按{coupon.get('label')}计算"
+                        if coupon.get("applied") and coupon.get("label")
+                        else ""
+                    )
 
-            # 90-day historical low comparison (sample >= 3)
-            price_stats = stats.get("price_stats") or {}
-            sample_cnt = int(price_stats.get("count") or 0)
-            median_usd = price_stats.get("median_usd")
-            min_usd = price_stats.get("min_usd")
-            if sample_cnt >= 3 and median_usd is not None:
-                if annual_usd <= float(median_usd) * 0.8 or (
-                    min_usd is not None and annual_usd <= float(min_usd)
-                ):
-                    is_historical_low = True
-                    score += 15
-                    reasons.append(f"折合${annual_usd:.2f}/年(90天史低)+15")
+                    if eff_usd <= budget_usd:
+                        score += 25
+                        if period == "year":
+                            reasons.append(f"低价年付(折合${eff_usd:.2f}/年{coupon_note})+25")
+                        else:
+                            p_cn = _PERIOD_CN_LABELS.get(period, period)
+                            reasons.append(f"低价({p_cn} {raw_p}，折合${eff_usd:.2f}/年{coupon_note})+25")
+                    elif eff_usd <= max_usd:
+                        score += 15
+                        if period == "year":
+                            reasons.append(f"合理年付(折合${eff_usd:.2f}/年{coupon_note})+15")
+                        else:
+                            p_cn = _PERIOD_CN_LABELS.get(period, period)
+                            reasons.append(f"合理价({p_cn} {raw_p}，折合${eff_usd:.2f}/年{coupon_note})+15")
+
+                    # 90-day historical low comparison (sample >= 3)
+                    price_stats = stats.get("price_stats") or {}
+                    sample_cnt = _safe_int(price_stats.get("count"), 0)
+                    median_usd = price_stats.get("median_usd")
+                    min_usd = price_stats.get("min_usd")
+                    if sample_cnt >= 3 and median_usd is not None:
+                        med_f = _safe_float(median_usd, -1.0)
+                        min_f = _safe_float(min_usd, -1.0)
+                        if (med_f > 0 and eff_usd <= med_f * 0.8) or (min_f > 0 and eff_usd <= min_f):
+                            is_historical_low = True
+                            score += 15
+                            reasons.append(f"折合${eff_usd:.2f}/年(90天史低)+15")
     else:
         deal_hits = _match_keywords(text_lower, rules.get("deal_high_value_keywords") or [])
         if deal_hits:
             bonus = min(35, 22 + (len(deal_hits) - 1) * 6)
             score += bonus
             reasons.append(f"高价值羊毛({','.join(deal_hits[:3])})+{bonus}")
-        if FREE_DEAL_RE.search(combined_text):
+        if not is_out_of_stock and FREE_DEAL_RE.search(combined_text):
             score += 20
             reasons.append("免费额度/白嫖+20")
 
     if priority_hits:
         score += 20
         reasons.append(f"个人关注({','.join(priority_hits[:2])})+20")
-    elif item_dict.get("is_priority"):
+    elif safe_item.get("is_priority"):
         score += 15
         reasons.append("重点监控项+15")
 
@@ -758,13 +1467,31 @@ def classify_and_score(
         reasons.append(f"低信誉扣分({bad_vendor_hits[0]})-40")
 
     if is_aff:
-        aff_penalty = int(rules.get("aff_penalty", -20))
+        aff_penalty = _safe_int(rules.get("aff_penalty"), -20)
         score += aff_penalty
         reasons.append(f"含AFF({aff_penalty})")
 
+    if is_out_of_stock:
+        oos_penalty = _safe_int(rules.get("out_of_stock_penalty"), -10)
+        if oos_penalty > 0:
+            oos_penalty = -oos_penalty
+        score += oos_penalty
+        if stock_raw:
+            reasons.append(f"缺货({stock_raw}){oos_penalty}")
+        else:
+            reasons.append(f"缺货{oos_penalty}")
+
     score = max(0, min(100, int(score)))
-    should_realtime = score >= realtime_threshold
+    # Out-of-stock items are strictly blocked from realtime push (may still enter digest)
+    should_realtime = (not is_out_of_stock) and (score >= realtime_threshold)
     should_digest = (not should_realtime) and (score >= digest_threshold)
+
+    price_eligible_for_history = bool(
+        price_info is not None
+        and price_info.get("period_known")
+        and price_info.get("annual_usd") is not None
+        and not is_out_of_stock
+    )
 
     return {
         "category": category,
@@ -785,6 +1512,12 @@ def classify_and_score(
         "price_info": price_info,
         "price_merchant": price_merchant,
         "price_route": price_route,
+        "price_plan_key": price_plan_key,
+        "price_eligible_for_history": price_eligible_for_history,
+        "stock_status": stock_status,
+        "stock_raw": stock_raw,
+        "stock_quantity": stock_quantity,
+        "is_out_of_stock": is_out_of_stock,
         "muted": False,
         "published_at": published_at,
         "reason": "; ".join(reasons) if reasons else "常规收录",

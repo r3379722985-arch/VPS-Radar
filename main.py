@@ -159,7 +159,13 @@ class RadarEngine:
         self.config_path = config_path
         redact.install_root_redaction_filter(_extract_config_secrets(config))
 
-        self.db = RadarDB(str(config.get("database_path") or "./data/radar.db"))
+        rules_cfg = config.get("rules") or {}
+        exchange_rates = rules_cfg.get("exchange_rates") or config.get("exchange_rates")
+        self.db = RadarDB(
+            str(config.get("database_path") or "./data/radar.db"),
+            exchange_rates=exchange_rates,
+        )
+        self.db.migrate_price_history(exchange_rates=exchange_rates)
         self.notifier = Notifier(config=config, db=self.db)
         self.bot_poller = TelegramBotPoller(
             notifier=self.notifier,
@@ -475,10 +481,12 @@ class RadarEngine:
         )
 
         rules = self.config.get("rules") or {}
-        merchant, route = scorer.infer_price_identity(title, content, canonical_url, rules)
+        _, price_canonical_url, _ = scorer._select_canonical_url(raw_item)
+        merchant, route = scorer.infer_price_identity(title, content, price_canonical_url, rules)
+        plan_key = scorer.infer_price_plan_key(title, content, price_canonical_url, rules)
         price_stats = (
-            self.db.get_90d_price_median(merchant or route, route=route, days=90)
-            if (merchant or route != "general")
+            self.db.get_90d_price_median(merchant, route=route, days=90, plan_key=plan_key)
+            if merchant
             else {"count": 0, "median_usd": None, "min_usd": None}
         )
 
@@ -575,20 +583,35 @@ class RadarEngine:
         item_id, is_new = self.db.upsert_item(scored, dedup_window_hours=dedup_hours)
         scored["id"] = item_id
 
-        # Record VPS normalized price into 90-day price_history
+        # Record VPS normalized price into 90-day price_history (only known period & non-OOS)
         pinfo = scored.get("price_info")
-        if is_new and not scored["muted"] and scored["category"] == "vps" and isinstance(pinfo, dict):
+        if (
+            is_new
+            and not scored["muted"]
+            and scored["category"] == "vps"
+            and scored.get("price_eligible_for_history")
+            and isinstance(pinfo, dict)
+            and pinfo.get("period_known")
+        ):
+            eff_usd = pinfo.get("effective_annual_usd")
+            if eff_usd is None:
+                eff_usd = pinfo.get("annual_usd")
             merchant = str(scored.get("price_merchant") or "")
             route = str(scored.get("price_route") or "general")
-            if merchant or route != "general":
+            plan_key = str(scored.get("price_plan_key") or "")
+            if merchant and eff_usd is not None:
                 self.db.record_price(
                     merchant=merchant,
                     route=route,
-                    annual_usd=float(pinfo["annual_usd"]),
+                    annual_usd=float(eff_usd),
                     raw_price=str(pinfo.get("raw_price") or ""),
                     currency=str(pinfo.get("currency") or "USD"),
                     source_name=scored["source_name"],
                     item_id=item_id,
+                    plan_key=plan_key,
+                    period=str(pinfo.get("period") or "unknown"),
+                    amount=float(pinfo["amount"]) if pinfo.get("amount") is not None else None,
+                    parser_version=int(pinfo.get("parser_version") or scorer.PRICE_PARSER_VERSION),
                 )
 
         if (
@@ -608,7 +631,13 @@ class RadarEngine:
             )
 
         pushed = False
-        if is_new and not scored["muted"] and self.notifier.should_push_realtime(scored):
+        if (
+            is_new
+            and not scored["muted"]
+            and not scored.get("is_out_of_stock")
+            and scored.get("should_push_realtime")
+            and self.notifier.should_push_realtime(scored)
+        ):
             pushed = self.notifier.push_item(scored)
             if pushed:
                 self.db.mark_pushed_realtime(item_id)
@@ -621,6 +650,8 @@ class RadarEngine:
             "score": scored["score"],
             "risk_level": scored["risk_level"],
             "is_historical_low": bool(scored.get("is_historical_low")),
+            "stock_status": str(scored.get("stock_status") or "unknown"),
+            "is_out_of_stock": bool(scored.get("is_out_of_stock")),
         }
 
     def run_poll_cycle(self, apply_jitter: bool = True) -> dict[str, int]:

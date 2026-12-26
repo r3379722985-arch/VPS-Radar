@@ -349,6 +349,8 @@ class Notifier:
     def should_push_realtime(self, item: dict[str, Any]) -> bool:
         if item.get("muted"):
             return False
+        if item.get("is_out_of_stock") or str(item.get("stock_status") or "").lower() == "out_of_stock":
+            return False
         category = str(item.get("category") or "").lower()
         risk_level = str(item.get("risk_level") or "NONE").upper()
         score = int(item.get("score") or 0)
@@ -396,13 +398,27 @@ class Notifier:
         tags: list[str] = []
         if item.get("is_priority"):
             tags.append("重点")
+        if item.get("is_out_of_stock") or str(item.get("stock_status") or "").lower() == "out_of_stock":
+            tags.append("缺货")
         if item.get("is_historical_low"):
             tags.append("90天史低")
         if item.get("is_aff"):
             tags.append("原贴含AFF已清洗")
         tag_str = f" ({' / '.join(tags)})" if tags else ""
 
-        snippet = content if content != title else ""
+        snippet = ""
+        if content and content != title:
+            body_lines = content.splitlines()
+            if title and body_lines:
+                first_line = body_lines[0].strip()
+                if first_line == title:
+                    body_lines = body_lines[1:]
+                    while body_lines and not body_lines[0].strip():
+                        body_lines = body_lines[1:]
+                elif len(title) >= 120 and first_line.startswith(title):
+                    tail = first_line[len(title):].strip()
+                    body_lines = ([tail] if tail else []) + body_lines[1:]
+            snippet = "\n".join(body_lines).strip()
         if len(snippet) > 320:
             snippet = snippet[:317] + "..."
 

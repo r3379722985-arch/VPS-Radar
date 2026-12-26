@@ -30,8 +30,13 @@ _FAULT_SIGNAL_RE = re.compile(
 class RadarDB:
     """Thread-safe SQLite storage with WAL mode, optional FTS5, price history, and source health tracking."""
 
-    def __init__(self, db_path: str) -> None:
+    def __init__(
+        self,
+        db_path: str,
+        exchange_rates: Optional[dict[str, float]] = None,
+    ) -> None:
         self.db_path = db_path
+        self._exchange_rates = dict(exchange_rates) if exchange_rates else None
         parent = os.path.dirname(os.path.abspath(db_path))
         if parent and not os.path.exists(parent):
             os.makedirs(parent, exist_ok=True)
@@ -48,6 +53,7 @@ class RadarDB:
 
         self._configure_pragmas()
         self._init_schema()
+        self.migrate_price_history(exchange_rates=self._exchange_rates)
 
     def _configure_pragmas(self) -> None:
         with self._lock:
@@ -172,6 +178,12 @@ class RadarDB:
                     total_failures INTEGER NOT NULL DEFAULT 0
                 );
 
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS price_history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     merchant TEXT NOT NULL DEFAULT '',
@@ -180,6 +192,10 @@ class RadarDB:
                     annual_usd REAL NOT NULL,
                     raw_price TEXT NOT NULL DEFAULT '',
                     currency TEXT NOT NULL DEFAULT 'USD',
+                    period TEXT NOT NULL DEFAULT 'unknown',
+                    amount REAL,
+                    parser_version INTEGER NOT NULL DEFAULT 2,
+                    is_valid INTEGER NOT NULL DEFAULT 1,
                     source_name TEXT NOT NULL DEFAULT '',
                     item_id INTEGER,
                     recorded_at INTEGER NOT NULL
@@ -210,6 +226,191 @@ class RadarDB:
             cur.execute("ALTER TABLE airport_probes ADD COLUMN region_counts TEXT NOT NULL DEFAULT '{}';")
         if "fake_nodes_detected" not in probe_cols:
             cur.execute("ALTER TABLE airport_probes ADD COLUMN fake_nodes_detected INTEGER NOT NULL DEFAULT 0;")
+
+        price_cols = {row[1] for row in cur.execute("PRAGMA table_info(price_history);").fetchall()}
+        if "period" not in price_cols:
+            cur.execute("ALTER TABLE price_history ADD COLUMN period TEXT NOT NULL DEFAULT 'unknown';")
+        if "amount" not in price_cols:
+            cur.execute("ALTER TABLE price_history ADD COLUMN amount REAL;")
+        if "parser_version" not in price_cols:
+            cur.execute("ALTER TABLE price_history ADD COLUMN parser_version INTEGER NOT NULL DEFAULT 1;")
+        if "is_valid" not in price_cols:
+            cur.execute("ALTER TABLE price_history ADD COLUMN is_valid INTEGER NOT NULL DEFAULT 1;")
+
+    def get_meta(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM meta WHERE key = ?",
+                (str(key),),
+            ).fetchone()
+            return str(row["value"]) if row is not None else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        now = int(time.time())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO meta (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (str(key), str(value), now),
+            )
+            self._conn.commit()
+
+    def migrate_price_history(
+        self,
+        exchange_rates: Optional[dict[str, float]] = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Idempotently migrate legacy price_history rows using the v2 price parser.
+
+        Rows linked to an existing item in `items` are re-parsed; rows that are out-of-stock,
+        have unknown billing period, or lack source text are marked invalid (is_valid=0) so
+        they never pollute 90-day historical-low comparisons.
+        """
+        import scorer
+
+        target_ver = int(getattr(scorer, "PRICE_PARSER_VERSION", 2))
+        rates = exchange_rates if exchange_rates is not None else self._exchange_rates
+
+        with self._lock:
+            user_ver = int(self._conn.execute("PRAGMA user_version;").fetchone()[0] or 0)
+            meta_row = self._conn.execute(
+                "SELECT value FROM meta WHERE key = 'price_parser_version'"
+            ).fetchone()
+            try:
+                meta_ver = int(meta_row["value"]) if meta_row is not None else 0
+            except (TypeError, ValueError):
+                meta_ver = 0
+
+            if not force and user_ver >= target_ver and meta_ver >= target_ver:
+                return {
+                    "migrated": False,
+                    "recalculated": 0,
+                    "invalidated": 0,
+                    "version": target_ver,
+                }
+
+            legacy_rows = self._conn.execute(
+                """
+                SELECT id, item_id, annual_usd, raw_price, currency
+                FROM price_history
+                WHERE parser_version < ?
+                """,
+                (target_ver,),
+            ).fetchall()
+
+            recalculated = 0
+            invalidated = 0
+
+            for prow in legacy_rows:
+                pid = int(prow["id"])
+                item_id = prow["item_id"]
+                item_row = None
+                if item_id is not None:
+                    item_row = self._conn.execute(
+                        "SELECT title, content, source_type FROM items WHERE id = ?",
+                        (int(item_id),),
+                    ).fetchone()
+
+                if item_row is not None:
+                    title = str(item_row["title"] or "")
+                    content = str(item_row["content"] or "")
+                    source_type = str(item_row["source_type"] or "")
+                    stock = scorer.extract_stock_status(title, content, source_type=source_type)
+                    pinfo = scorer.extract_and_normalize_price(title, content, exchange_rates=rates)
+                    eff_usd = (
+                        pinfo.get("effective_annual_usd")
+                        if isinstance(pinfo, dict) and pinfo.get("effective_annual_usd") is not None
+                        else (pinfo.get("annual_usd") if isinstance(pinfo, dict) else None)
+                    )
+                    if (
+                        stock.get("status") != "out_of_stock"
+                        and isinstance(pinfo, dict)
+                        and pinfo.get("period_known")
+                        and eff_usd is not None
+                    ):
+                        self._conn.execute(
+                            """
+                            UPDATE price_history
+                            SET annual_usd = ?,
+                                raw_price = ?,
+                                currency = ?,
+                                period = ?,
+                                amount = ?,
+                                parser_version = ?,
+                                is_valid = 1
+                            WHERE id = ?
+                            """,
+                            (
+                                round(float(eff_usd), 2),
+                                str(pinfo.get("raw_price") or "")[:64],
+                                str(pinfo.get("currency") or "USD").upper()[:12],
+                                str(pinfo.get("period") or "unknown")[:24],
+                                float(pinfo["amount"]) if pinfo.get("amount") is not None else None,
+                                target_ver,
+                                pid,
+                            ),
+                        )
+                        recalculated += 1
+                    else:
+                        self._conn.execute(
+                            """
+                            UPDATE price_history
+                            SET period = ?,
+                                parser_version = ?,
+                                is_valid = 0
+                            WHERE id = ?
+                            """,
+                            (
+                                str(pinfo.get("period") or "unknown")[:24] if isinstance(pinfo, dict) else "unknown",
+                                target_ver,
+                                pid,
+                            ),
+                        )
+                        invalidated += 1
+                else:
+                    self._conn.execute(
+                        """
+                        UPDATE price_history
+                        SET period = 'unknown',
+                            parser_version = ?,
+                            is_valid = 0
+                        WHERE id = ?
+                        """,
+                        (target_ver, pid),
+                    )
+                    invalidated += 1
+
+            now = int(time.time())
+            self._conn.execute(
+                """
+                INSERT INTO meta (key, value, updated_at)
+                VALUES ('price_parser_version', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (str(target_ver), now),
+            )
+            self._conn.execute(f"PRAGMA user_version = {int(target_ver)};")
+            self._conn.commit()
+
+            logger.info(
+                "Price history migration v%d done: recalculated=%d invalidated=%d",
+                target_ver,
+                recalculated,
+                invalidated,
+            )
+            return {
+                "migrated": True,
+                "recalculated": recalculated,
+                "invalidated": invalidated,
+                "version": target_ver,
+            }
 
     def _init_fts5(self) -> None:
         with self._lock:
@@ -654,18 +855,30 @@ class RadarDB:
         item_id: Optional[int] = None,
         plan_key: str = "",
         recorded_at: Optional[int] = None,
+        period: str = "year",
+        amount: Optional[float] = None,
+        parser_version: Optional[int] = None,
+        is_valid: int = 1,
     ) -> int:
+        import scorer
+
         m_clean = (merchant or "").strip().lower()[:80]
         r_clean = (route or "general").strip().lower()[:60]
         p_key = (plan_key or (f"{m_clean}:{r_clean}" if m_clean else r_clean)).strip().lower()[:140]
         ts = int(recorded_at or time.time())
+        ver = int(parser_version if parser_version is not None else getattr(scorer, "PRICE_PARSER_VERSION", 2))
+        per_clean = str(period or "unknown").strip().lower()[:24]
+        amt_val = float(amount) if amount is not None else None
+        valid_flag = 1 if is_valid else 0
+
         with self._lock:
             cur = self._conn.execute(
                 """
                 INSERT INTO price_history (
                     merchant, route, plan_key, annual_usd, raw_price,
-                    currency, source_name, item_id, recorded_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    currency, period, amount, parser_version, is_valid,
+                    source_name, item_id, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     m_clean,
@@ -674,6 +887,10 @@ class RadarDB:
                     round(float(annual_usd), 2),
                     str(raw_price or "")[:64],
                     str(currency or "USD").upper()[:12],
+                    per_clean,
+                    amt_val,
+                    ver,
+                    valid_flag,
                     str(source_name or "")[:120],
                     int(item_id) if item_id is not None else None,
                     ts,
@@ -687,42 +904,71 @@ class RadarDB:
         merchant_or_route: str,
         route: str = "",
         days: int = 90,
+        plan_key: str = "",
     ) -> dict[str, Any]:
-        """Return 90-day sample count, median, and minimum annual USD price for a merchant/route key."""
+        """Return 90-day sample count, median, and minimum annual USD price strictly within the same merchant+route."""
+        import scorer
+
         cutoff = int(time.time()) - max(1, int(days)) * 86400
         key1 = (merchant_or_route or "").strip().lower()
         route_clean = (route or "").strip().lower()
-        if not key1 and not route_clean:
+        plan_clean = (plan_key or "").strip().lower()
+        min_ver = int(getattr(scorer, "PRICE_PARSER_VERSION", 2))
+
+        if not key1 and not route_clean and not plan_clean:
             return {"count": 0, "median_usd": None, "min_usd": None}
 
         with self._lock:
             rows: list[sqlite3.Row] = []
-            if key1 and route_clean:
+            # 1. Prefer exact product/plan-level history when available (>= 3 samples)
+            if plan_clean and plan_clean.count("|") >= 2:
                 rows = self._conn.execute(
                     """
                     SELECT annual_usd FROM price_history
-                    WHERE merchant = ? AND route = ? AND recorded_at >= ?
+                    WHERE plan_key = ?
+                      AND is_valid = 1
+                      AND parser_version >= ?
+                      AND recorded_at >= ?
                     """,
-                    (key1, route_clean, cutoff),
+                    (plan_clean, min_ver, cutoff),
                 ).fetchall()
 
-            if len(rows) < 3 and key1:
+            # 2. Strict merchant + route scope (never mix other merchants or other routes)
+            if len(rows) < 3 and key1 and route_clean:
                 rows = self._conn.execute(
                     """
                     SELECT annual_usd FROM price_history
-                    WHERE (plan_key = ? OR merchant = ? OR route = ?) AND recorded_at >= ?
+                    WHERE merchant = ?
+                      AND route = ?
+                      AND is_valid = 1
+                      AND parser_version >= ?
+                      AND recorded_at >= ?
                     """,
-                    (key1, key1, key1, cutoff),
+                    (key1, route_clean, min_ver, cutoff),
                 ).fetchall()
-
-            if len(rows) < 3 and route_clean and route_clean != "general":
-                rows = self._conn.execute(
-                    """
-                    SELECT annual_usd FROM price_history
-                    WHERE route = ? AND recorded_at >= ?
-                    """,
-                    (route_clean, cutoff),
-                ).fetchall()
+            elif not rows and key1 and not route_clean:
+                if ":" in key1 or "|" in key1:
+                    rows = self._conn.execute(
+                        """
+                        SELECT annual_usd FROM price_history
+                        WHERE plan_key = ?
+                          AND is_valid = 1
+                          AND parser_version >= ?
+                          AND recorded_at >= ?
+                        """,
+                        (key1, min_ver, cutoff),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        """
+                        SELECT annual_usd FROM price_history
+                        WHERE (merchant = ? OR (merchant = '' AND route = ?))
+                          AND is_valid = 1
+                          AND parser_version >= ?
+                          AND recorded_at >= ?
+                        """,
+                        (key1, key1, min_ver, cutoff),
+                    ).fetchall()
 
         prices = [float(r["annual_usd"]) for r in rows if float(r["annual_usd"]) > 0]
         if not prices:

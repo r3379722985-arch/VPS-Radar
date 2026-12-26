@@ -648,20 +648,38 @@ class RadarWebServer:
     def _enrich_item_badges(self, row: dict[str, Any]) -> None:
         cat = str(row.get("category") or "")
         reason = str(row.get("reason") or "")
+        title = str(row.get("title") or "")
+        content = str(row.get("content") or "")
         price_badge = ""
         alert_badges: list[str] = []
 
         if cat == "vps":
+            rules = self.config.get("rules") or {}
+            exchange_rates = rules.get("exchange_rates") or self.config.get("exchange_rates")
             pinfo = scorer.extract_and_normalize_price(
-                str(row.get("title") or ""),
-                str(row.get("content") or ""),
+                title,
+                content,
+                exchange_rates=exchange_rates,
             )
-            if pinfo is not None:
-                annual = float(pinfo["annual_usd"])
-                if _HIST_LOW_RE.search(reason):
-                    price_badge = f"折合 ${annual:.2f}/年 · 90天史低"
-                else:
-                    price_badge = f"折合 ${annual:.2f}/年"
+            stock_info = scorer.extract_stock_status(
+                title,
+                content,
+                source_type=str(row.get("source_type") or ""),
+            )
+            is_oos = stock_info.get("status") == "out_of_stock" or ("缺货" in reason)
+            if is_oos:
+                alert_badges.append("缺货")
+
+            if pinfo is not None and pinfo.get("period_known"):
+                eff_val = pinfo.get("effective_annual_usd")
+                if eff_val is None:
+                    eff_val = pinfo.get("annual_usd")
+                if eff_val is not None:
+                    annual = float(eff_val)
+                    if not is_oos and _HIST_LOW_RE.search(reason):
+                        price_badge = f"折合 ${annual:.2f}/年 · 90天史低"
+                    else:
+                        price_badge = f"折合 ${annual:.2f}/年"
         elif cat == "airport":
             if "回环" in reason or "假地址" in reason:
                 alert_badges.append("假节点告警")

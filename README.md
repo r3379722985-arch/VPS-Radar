@@ -2,7 +2,7 @@
 
 机场跑路预警和 VPS 补货、价格监控服务。跑在 Linux 服务器上，用 Python 3 标准库，不装第三方包。
 
-当前发布版本：v3.0.0
+当前发布版本：v3.1.0
 
 ## 做什么
 
@@ -20,7 +20,7 @@
 
 ```bash
 mkdir -p /tmp/vps-radar
-tar -xzf vps-radar-v3.tar.gz -C /tmp/vps-radar
+tar -xzf vps-radar-v3.1.0.tar.gz -C /tmp/vps-radar
 cd /tmp/vps-radar
 sudo bash install.sh
 sudo nano /opt/vps-radar/config.json
@@ -46,6 +46,7 @@ systemctl status vps-radar
 journalctl -u vps-radar -f
 sudo -u vpsradar python3 /opt/vps-radar/main.py --config /opt/vps-radar/config.json --once
 sudo -u vpsradar python3 -m unittest /opt/vps-radar/test_vps_radar.py -v
+sudo -u vpsradar python3 -m unittest /opt/vps-radar/test_v3_1_regressions.py -v
 ```
 
 看板默认地址是 `http://127.0.0.1:8787`。从外面访问时用 SSH 隧道或反向代理，不要把端口直接暴露到公网。
