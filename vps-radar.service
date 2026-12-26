@@ -1,0 +1,34 @@
+[Unit]
+Description=VPS & Airport Lightweight Intelligence Radar
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vpsradar
+Group=vpsradar
+WorkingDirectory=/opt/vps-radar
+ExecStart=/usr/bin/python3 /opt/vps-radar/main.py --config /opt/vps-radar/config.json
+Restart=on-failure
+RestartSec=10
+
+# Resource isolation: prioritize proxy / forwarding workloads under any load or memory pressure
+MemoryHigh=120M
+MemoryMax=180M
+CPUQuota=20%
+Nice=10
+IOSchedulingClass=idle
+OOMScoreAdjust=500
+
+# Security hardening (ReadWritePaths includes /opt/vps-radar for atomic config.json hot-save and SQLite WAL)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/vps-radar
+
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+[Install]
+WantedBy=multi-user.target

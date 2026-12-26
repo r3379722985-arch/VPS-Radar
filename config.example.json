@@ -1,0 +1,373 @@
+{
+  "web": {
+    "host": "127.0.0.1",
+    "port": 8787,
+    "access_token": "CHANGE_ME_STRONG_WEB_TOKEN"
+  },
+  "database_path": "./data/radar.db",
+  "poll_interval_sec": 180,
+  "probe_interval_sec": 1800,
+  "digest_time_hhmm": "21:30",
+  "ingest_secret": "CHANGE_ME_INGEST_WEBHOOK_SECRET",
+  "healthcheck_url": "",
+  "http_timeout_sec": 12,
+  "tg_min_interval_sec": 1.5,
+  "sources": {
+    "telegram_channels": [
+      {
+        "channel": "gebaopiCloud",
+        "name": "割包皮云/机场观察",
+        "category_hint": "auto",
+        "enabled": true
+      },
+      {
+        "channel": "airportbbq1",
+        "name": "机场跑路预警频道",
+        "category_hint": "airport",
+        "enabled": true
+      },
+      {
+        "channel": "DuyaoSS",
+        "name": "毒药机场测速与观察",
+        "category_hint": "airport",
+        "enabled": true
+      },
+      {
+        "channel": "hostmonit",
+        "name": "HostMonit 补货监控",
+        "category_hint": "vps",
+        "enabled": true
+      },
+      {
+        "channel": "bandwagonhostnews",
+        "name": "搬瓦工补货情报",
+        "category_hint": "vps",
+        "enabled": true
+      },
+      {
+        "channel": "dmitnews",
+        "name": "DMIT 补货情报",
+        "category_hint": "vps",
+        "enabled": true
+      },
+      {
+        "channel": "dmit_inc_cn",
+        "name": "DMIT 中文频道",
+        "category_hint": "vps",
+        "enabled": true
+      },
+      {
+        "channel": "vps_xhq",
+        "name": "VPS 信号器",
+        "category_hint": "vps",
+        "enabled": true
+      },
+      {
+        "channel": "nodeseekc",
+        "name": "NodeSeek 精选搬运",
+        "category_hint": "auto",
+        "enabled": true
+      },
+      {
+        "channel": "Push_Forum",
+        "name": "论坛热帖推送",
+        "category_hint": "auto",
+        "enabled": true
+      },
+      {
+        "channel": "pk_oa",
+        "name": "实用羊毛与线报",
+        "category_hint": "deal",
+        "enabled": true
+      },
+      {
+        "channel": "vps_track_share",
+        "name": "VPS 追踪分享",
+        "category_hint": "vps",
+        "enabled": true
+      },
+      {
+        "channel": "vmiss_com",
+        "name": "VMISS 官方频道",
+        "category_hint": "vps",
+        "enabled": true
+      },
+      {
+        "channel": "zhetengsha",
+        "name": "折腾啥科技线报",
+        "category_hint": "deal",
+        "enabled": true
+      }
+    ],
+    "rss_feeds": [
+      {
+        "name": "NodeSeek",
+        "url": "https://rss.nodeseek.com/",
+        "category_hint": "auto",
+        "enabled": true
+      },
+      {
+        "name": "Linux.do",
+        "url": "https://linux.do/latest.rss",
+        "category_hint": "auto",
+        "enabled": true
+      },
+      {
+        "name": "V2EX",
+        "url": "https://www.v2ex.com/index.xml",
+        "category_hint": "auto",
+        "enabled": true
+      },
+      {
+        "name": "LowEndBox",
+        "url": "https://lowendbox.com/feed/",
+        "category_hint": "vps",
+        "enabled": true
+      }
+    ],
+    "x_accounts": [
+      {
+        "handle": "DMIT_INC",
+        "name": "DMIT 官方",
+        "category_hint": "vps",
+        "is_priority": true,
+        "enabled": true
+      },
+      {
+        "handle": "Cloudflare",
+        "name": "Cloudflare",
+        "category_hint": "deal",
+        "is_priority": false,
+        "enabled": true
+      }
+    ]
+  },
+  "whmcs_monitors": [
+    {
+      "name": "示例-DMIT-LAX-Pro-WEE",
+      "url": "https://www.dmit.io/cart.php?a=add&pid=183",
+      "out_of_stock_keywords": [
+        "Out of Stock",
+        "缺货",
+        "已售罄",
+        "Sold Out"
+      ],
+      "in_stock_keywords": [
+        "Order Summary",
+        "Configure",
+        "Add to Cart",
+        "加入购物车",
+        "继续"
+      ],
+      "cooldown_minutes": 60,
+      "confirm_count": 2,
+      "enabled": false
+    }
+  ],
+  "airports": [
+    {
+      "name": "示例主力机场",
+      "homepage": "https://example-airport.invalid",
+      "sub_url": "",
+      "official_tg": "example_airport_notice",
+      "keywords": [
+        "示例主力机场",
+        "example-airport"
+      ],
+      "is_priority": true
+    }
+  ],
+  "rules": {
+    "realtime_score_threshold": 80,
+    "digest_score_threshold": 60,
+    "dedup_window_hours": 72,
+    "aff_penalty": -20,
+    "retention_days_low_score": 30,
+    "retention_days_high_score": 180,
+    "max_annual_price_usd": 35.0,
+    "budget_annual_price_usd": 15.0,
+    "max_annual_price_cny": 260.0,
+    "priority_keywords": [
+      "DMIT",
+      "BandwagonHost",
+      "搬瓦工",
+      "Netcup",
+      "Oracle",
+      "甲骨文",
+      "CMIN2",
+      "CN2 GIA",
+      "免费额度"
+    ],
+    "vps_line_keywords": [
+      "CN2 GIA",
+      "CN2GIA",
+      "CMIN2",
+      "AS9929",
+      "9929",
+      "软银",
+      "IIJ",
+      "三网优化",
+      "原生IP",
+      "双ISP",
+      "香港直连",
+      "新加坡直连",
+      "GIA",
+      "三网CN2"
+    ],
+    "vps_promo_keywords": [
+      "黑五",
+      "闪购",
+      "限量",
+      "补货",
+      "传家宝",
+      "特价",
+      "史低",
+      "周年庆",
+      "循环折扣",
+      "年付特价",
+      "restock",
+      "flash sale",
+      "black friday"
+    ],
+    "vps_trusted_vendors": [
+      "DMIT",
+      "BandwagonHost",
+      "搬瓦工",
+      "瓦工",
+      "Netcup",
+      "GreenCloud",
+      "绿云",
+      "SpartanHost",
+      "斯巴达",
+      "Oracle",
+      "甲骨文",
+      "Claw",
+      "CloudCone",
+      "RackNerd",
+      "V.PS",
+      "VMISS",
+      "YxVM",
+      "OVH",
+      "Hetzner",
+      "Vultr"
+    ],
+    "deal_high_value_keywords": [
+      "免费额度",
+      "赠金",
+      "白嫖",
+      "学生包",
+      "开源限免",
+      "API额度",
+      "永久免费",
+      "免费域名",
+      "云额度",
+      "Cloudflare",
+      "Gemini",
+      "OpenAI",
+      "Claude",
+      "DeepSeek",
+      "GitHub",
+      "AWS",
+      "GCP",
+      "Azure",
+      "免费领"
+    ],
+    "airport_keywords": [
+      "机场",
+      "梯子",
+      "节点",
+      "订阅",
+      "专线",
+      "IEPL",
+      "IPLC",
+      "中转",
+      "跑路",
+      "失联",
+      "拔线",
+      "删群",
+      "换壳",
+      "拉闸",
+      "清退",
+      "被喝茶",
+      "全红"
+    ],
+    "airport_maintenance_keywords": [
+      "例行维护",
+      "正常维护",
+      "维护公告",
+      "维护通知",
+      "线路维护",
+      "系统升级",
+      "升级维护",
+      "预计恢复",
+      "割接",
+      "机房维护",
+      "scheduled maintenance"
+    ],
+    "airport_l4_crypto_keywords": [
+      "仅支持USDT",
+      "只收USDT",
+      "仅收USDT",
+      "只支持虚拟币",
+      "仅限虚拟币",
+      "只收虚拟币",
+      "仅支持加密货币",
+      "only usdt"
+    ],
+    "airport_l4_group_keywords": [
+      "删群",
+      "解散群",
+      "全员禁言",
+      "关闭群聊",
+      "改名换壳",
+      "换壳重开",
+      "频道消失",
+      "清空频道",
+      "跑路实锤",
+      "彻底跑路",
+      "清退跑路"
+    ],
+    "airport_l4_promo_keywords": [
+      "永久套餐",
+      "终身套餐",
+      "永久不限流",
+      "极低价永久",
+      "买一送一",
+      "三年送三年",
+      "超低价年付",
+      "史低年付"
+    ],
+    "low_reputation_vendors": [
+      "灵车",
+      "跑路惯犯"
+    ],
+    "block_keywords": [
+      "溢价出",
+      "明盘收",
+      "求购",
+      "砍一刀",
+      "拉人头",
+      "返利App",
+      "私聊上车",
+      "拼多多助力",
+      "刷单",
+      "兼职"
+    ]
+  },
+  "notify": {
+    "burst_window_sec": 15,
+    "telegram": {
+      "enabled": false,
+      "bot_token": "",
+      "chat_id": "",
+      "api_base": "https://api.telegram.org",
+      "enable_bot_commands": false
+    },
+    "bark": {
+      "enabled": false,
+      "server_url": "https://api.day.app",
+      "device_key": "",
+      "group": "VPSRadar"
+    }
+  }
+}
